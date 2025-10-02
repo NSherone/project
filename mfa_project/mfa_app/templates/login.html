@@ -1,0 +1,638 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>MFA Full Flow Demo</title>
+    <style>
+      body {
+        font-family: Arial, sans-serif;
+        margin: 40px;
+      }
+      input,
+      button {
+        margin: 5px 0;
+        padding: 8px;
+        width: 220px;
+      }
+      .hidden {
+        display: none;
+      }
+      #status {
+        margin-top: 20px;
+        font-weight: bold;
+      }
+      #qr-code {
+        margin-top: 10px;
+      }
+    </style>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
+  </head>
+  <body>
+    <h1>MFA Full Flow Demo</h1>
+
+    <!-- LOGIN SECTION -->
+    <div id="login-section">
+      <h2>Login</h2>
+      <input type="text" id="username" placeholder="Username" /><br />
+      <input type="password" id="password" placeholder="Password" /><br />
+      <input
+        type="text"
+        id="otp"
+        placeholder="OTP (if MFA enabled)"
+        class="hidden"
+      /><br />
+      <button id="login-btn" onclick="login()">Login</button>
+      <button id="login-passkey-btn" onclick="loginWithPasskey()">
+        Login with Passkey
+      </button>
+      <button id="lost-device-btn" class="hidden" onclick="lostDevice()">
+        Lost device?
+      </button>
+    </div>
+
+    <!-- LOCKOUT TIMER -->
+    <div id="lockout-timer" class="hidden"></div>
+
+    <!-- MFA SETUP SECTION -->
+    <div id="mfa-setup-section" class="hidden">
+      <h3>Scan QR Code with Authenticator App</h3>
+      <div id="qr-code"></div>
+      <input
+        type="text"
+        id="setup-otp"
+        placeholder="Enter OTP from app"
+      /><br />
+      <button onclick="activateMFA()">Verify & Enable MFA</button>
+    </div>
+
+    <!-- NORMAL WELCOME SECTION -->
+    <div id="welcome-section" class="hidden">
+      <h2>Welcome!</h2>
+      <p>Login successful.</p>
+    </div>
+
+    <p id="unused-codes-count" class="hidden">
+      You have <span id="codes-count">0</span> unused backup codes.
+    </p>
+
+    <!-- MFA OPTIONS SECTION -->
+    <div id="mfa-section" class="hidden">
+      <h2>MFA Options</h2>
+      <button onclick="checkStatus()">Check MFA Status</button>
+      <button onclick="disableMFA()">Disable MFA</button><br />
+      <input
+        type="password"
+        id="disable-password"
+        placeholder="Confirm Password"
+      /><br />
+    </div>
+
+    <!-- PASSKEY SETUP SECTION -->
+
+    <div id="passkey-setup-section" class="hidden">
+      <h3>Passkey Setup</h3>
+      <p>
+        Scan this QR with your device, or press "Start Passkey Setup" if using
+        the same device:
+      </p>
+      <div id="passkey-qr"></div>
+      <button id="start-passkey-btn">Start Passkey Setup</button>
+      <div id="passkey-status"></div>
+    </div>
+
+    <!-- MFA or Passkey Choice -->
+    <div id="mfa-passkey-choice" class="hidden">
+      <p>It's your first login. What would you like to enable?</p>
+      <button id="enable-mfa-btn">Enable MFA</button>
+      <button id="enable-passkey-btn">Enable Passkey</button>
+      <button id="skip-btn">Skip</button>
+    </div>
+
+    <!-- LOST DEVICE SECTION -->
+    <div id="lost-device-section" class="hidden">
+      <h3>Lost your MFA device?</h3>
+      <button id="backup-btn" onclick="showBackupCodeForm()">
+        Enter Backup Code
+      </button>
+      <button id="admin-btn" onclick="requestAdminHelp()">
+        Request Admin Help
+      </button>
+
+      <div id="backup-code-form" class="hidden">
+        <input type="text" id="backupCode" placeholder="Enter backup code" />
+        <button id="submit-backup-btn" onclick="submitBackupCode()">
+          Submit
+        </button>
+      </div>
+    </div>
+
+    <!-- BACKUP CODE GENERATION -->
+    <div id="backup-manage-section" class="hidden">
+      <h3>Backup Codes</h3>
+      <ul id="backup-codes-list"></ul>
+    </div>
+
+    <div id="status"></div>
+
+    <script>
+      let accessToken = "",
+        refreshToken = "",
+        secretKey = "";
+      let usernameGlobal = "",
+        passwordGlobal = "";
+      let lockoutInterval,
+        lockoutActive = false;
+
+      async function apiFetch(url, options = {}) {
+        options.headers = options.headers || {};
+        if (!options.headers["Authorization"] && accessToken)
+          options.headers["Authorization"] = "Bearer " + accessToken;
+
+        let res = await fetch(url, options);
+
+        if (res.status === 401 && refreshToken) {
+          const refreshRes = await fetch("/api/token/refresh/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ refresh: refreshToken }),
+          });
+          if (refreshRes.ok) {
+            const data = await refreshRes.json();
+            accessToken = data.access;
+            options.headers["Authorization"] = "Bearer " + accessToken;
+            res = await fetch(url, options);
+          } else {
+            alert("Session expired. Please login again.");
+            location.reload();
+            return null;
+          }
+        }
+        return res;
+      }
+
+      function safeJson(res) {
+        const type = res.headers.get("content-type") || "";
+        return type.includes("application/json")
+          ? res.json()
+          : res.text().then((txt) => {
+              throw new Error(txt);
+            });
+      }
+
+      async function login() {
+        if (lockoutActive)
+          return alert("Account is locked. Wait for the countdown.");
+
+        const username = document.getElementById("username").value.trim();
+        const password = document.getElementById("password").value.trim();
+        const otp = document.getElementById("otp").value.trim();
+
+        if (!username || !password)
+          return alert("Please enter username and password.");
+
+        usernameGlobal = username;
+        passwordGlobal = password;
+
+        const payload = { username, password };
+        if (otp) payload.otp = otp;
+
+        let res;
+        try {
+          res = await fetch("/api/login/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        } catch (err) {
+          console.error("Fetch error:", err);
+          return alert("Network error. Check server.");
+        }
+
+        let data;
+        try {
+          data = await safeJson(res);
+          console.log("Login response:", data);
+        } catch (err) {
+          console.error("Invalid JSON:", err);
+          return alert("Server error");
+        }
+
+        if (!res.ok) {
+          if (res.status === 423 && data.lockout_seconds) {
+            startLockoutTimerFrontend(data.lockout_seconds);
+          }
+          document.getElementById("status").innerText =
+            data.detail || "Invalid credentials";
+          return;
+        }
+
+        // Save tokens
+        accessToken = data.tokens?.access || "";
+        refreshToken = data.tokens?.refresh || "";
+
+        // Update unused backup code count display
+        if (data.unused_backup_codes_count !== undefined) {
+          updateBackupCodeStatus(
+            data.unused_backup_codes_count,
+            data.new_backup_codes_required
+          );
+        }
+
+        // MFA required but OTP not provided
+        if (data.mfa_required && !otp) {
+          document.getElementById("otp").classList.remove("hidden");
+          document.getElementById("lost-device-btn").classList.remove("hidden");
+          document.getElementById("status").innerText =
+            data.detail || "MFA required. Enter OTP or Backup Code.";
+          return;
+        }
+
+        // Prompt to enable MFA on first login or after reset
+        if (data.prompt_enable_mfa) {
+          showMfaPasskeyChoice();
+          return;
+        }
+
+        // Complete login
+        document.getElementById("login-section").classList.add("hidden");
+        document
+          .getElementById(data.mfa_required ? "mfa-section" : "welcome-section")
+          .classList.remove("hidden");
+        document.getElementById("status").innerText =
+          data.detail || "Login successful!";
+      }
+
+      function showMfaPasskeyChoice() {
+        const choiceDiv = document.getElementById("mfa-passkey-choice");
+        choiceDiv.classList.remove("hidden");
+
+        // MFA button
+        document.getElementById("enable-mfa-btn").onclick = () => {
+          choiceDiv.classList.add("hidden");
+          document.getElementById("login-section").classList.add("hidden");
+          document
+            .getElementById("mfa-setup-section")
+            .classList.remove("hidden");
+          setupMFA();
+        };
+
+        // Passkey button
+        document.getElementById("enable-passkey-btn").onclick = () => {
+          choiceDiv.classList.add("hidden");
+          document.getElementById("login-section").classList.add("hidden");
+          setupPasskey();
+        };
+
+        // Skip button
+        document.getElementById("skip-btn").onclick = () => {
+          choiceDiv.classList.add("hidden");
+        };
+      }
+
+      function startLockoutTimerFrontend(totalSeconds) {
+        lockoutActive = true;
+        const timerDiv = document.getElementById("lockout-timer");
+        timerDiv.classList.remove("hidden");
+        document.getElementById("login-btn").disabled = true;
+        document.getElementById("lost-device-btn").disabled = true;
+
+        function updateTimer() {
+          if (totalSeconds <= 0) {
+            clearInterval(lockoutInterval);
+            lockoutActive = false;
+            timerDiv.classList.add("hidden");
+            document.getElementById("status").innerText =
+              "You can try logging in again.";
+            document.getElementById("login-btn").disabled = false;
+            document.getElementById("lost-device-btn").disabled = false;
+            return;
+          }
+          const minutes = Math.floor(totalSeconds / 60),
+            seconds = totalSeconds % 60;
+          timerDiv.innerText = `Too many attempts. Try again in ${minutes}m ${seconds}s`;
+          totalSeconds--;
+        }
+        updateTimer();
+        lockoutInterval = setInterval(updateTimer, 1000);
+      }
+
+      async function lostDevice() {
+        document.getElementById("login-section").classList.add("hidden");
+        document
+          .getElementById("lost-device-section")
+          .classList.remove("hidden");
+        if (lockoutActive)
+          return alert("Account is locked. Cannot submit lost device request.");
+      }
+
+      function showBackupCodeForm() {
+        document.getElementById("backup-code-form").classList.remove("hidden");
+      }
+
+      async function submitBackupCode() {
+        const code = document.getElementById("backupCode").value.trim();
+        if (!code) return alert("Enter backup code");
+
+        document.getElementById("admin-btn").disabled = true;
+        document.getElementById("submit-backup-btn").disabled = true;
+
+        try {
+          const res = await fetch("/api/mfa/backup/verify/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: usernameGlobal, code }),
+          });
+
+          const data = await safeJson(res);
+
+          if (res.ok) {
+            alert("Backup code accepted. The page will reload.");
+            document.getElementById("backupCode").value = "";
+
+            const unusedCount = data.unused_backup_codes_count || 0;
+            updateBackupCodeStatus(unusedCount, data.new_backup_codes_required);
+            location.reload();
+          } else throw data;
+        } catch (err) {
+          console.error(err);
+          alert(err.detail || "Invalid backup code. Try again.");
+          document.getElementById("backupCode").value = "";
+          document.getElementById("submit-backup-btn").disabled = false;
+          document.getElementById("admin-btn").disabled = false;
+        }
+      }
+
+      async function requestAdminHelp() {
+        document.getElementById("backupCode").disabled = true;
+        document.getElementById("submit-backup-btn").disabled = true;
+        document.getElementById("admin-btn").disabled = true;
+
+        const res = await apiFetch("/api/mfa/reset-request/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reason: "Lost device" }),
+        });
+        if (!res) return;
+
+        let data;
+        try {
+          data = await safeJson(res);
+        } catch (err) {
+          console.error(err);
+          alert("Server error");
+          return;
+        }
+
+        document.getElementById("lost-device-section").classList.add("hidden");
+
+        const interval = setInterval(async () => {
+          const checkRes = await apiFetch(
+            `/api/mfa/reset-request/${data.request_id}/`
+          );
+          const checkData = await safeJson(checkRes);
+          if (checkData.approved) {
+            clearInterval(interval);
+            alert("MFA reset approved. Please set up MFA again.");
+            document
+              .getElementById("mfa-setup-section")
+              .classList.remove("hidden");
+            setupMFA();
+          }
+        }, 5000);
+
+        alert(
+          data.detail || "Request submitted. Please wait for admin approval."
+        );
+        document.getElementById("lost-device-section").classList.add("hidden");
+        document.getElementById("status").innerText =
+          "Admin help requested. Your account is under review.";
+      }
+
+      async function setupMFA() {
+        const res = await apiFetch("/api/totp/setup/");
+        if (!res) return;
+        const data = await safeJson(res);
+        secretKey = data.secret_key;
+        document.getElementById("qr-code").innerHTML = "";
+        new QRCode(document.getElementById("qr-code"), {
+          text: data.qr,
+          width: 200,
+          height: 200,
+        });
+      }
+
+      async function activateMFA() {
+        const otp = document.getElementById("setup-otp").value;
+        if (!otp) return alert("Enter OTP from app");
+
+        const formData = new FormData();
+        formData.append("key", secretKey);
+        formData.append("token", otp);
+
+        const res = await fetch("/api/totp/setup/", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + accessToken },
+          body: formData,
+        });
+
+        const data = await safeJson(res);
+
+        if (res.status === 202) {
+          alert("MFA enabled successfully!");
+          document.getElementById("mfa-setup-section").classList.add("hidden");
+          document.getElementById("welcome-section").classList.remove("hidden");
+
+          if (unusedBackupCodesCount === 0) {
+            if (
+              confirm(
+                "MFA is enabled. Do you want to generate and download backup codes now?"
+              )
+            ) {
+              await generateBackupCodes();
+            }
+          }
+        } else {
+          alert(data.message || "Invalid OTP");
+        }
+      }
+
+      function base64UrlToBuffer(base64url) {
+        // Replace URL-safe chars
+        const base64 = base64url.replace(/-/g, "+").replace(/_/g, "/");
+        // Pad with '='
+        const padded = base64.padEnd(
+          base64.length + ((4 - (base64.length % 4)) % 4),
+          "="
+        );
+        const binary = atob(padded);
+        const buffer = new ArrayBuffer(binary.length);
+        const bytes = new Uint8Array(buffer);
+        for (let i = 0; i < binary.length; i++) {
+          bytes[i] = binary.charCodeAt(i);
+        }
+        return buffer;
+      }
+
+      async function setupPasskey() {
+        try {
+          const res = await apiFetch("/webauthn/register/options/");
+          if (!res) return;
+          const options = await safeJson(res);
+
+          // Convert Base64URL to ArrayBuffer
+          function base64UrlToBuffer(base64UrlString) {
+            const padding = "=".repeat((4 - (base64UrlString.length % 4)) % 4);
+            const base64 = (base64UrlString + padding)
+              .replace(/-/g, "+")
+              .replace(/_/g, "/");
+            const rawData = window.atob(base64);
+            const buffer = new ArrayBuffer(rawData.length);
+            const view = new Uint8Array(buffer);
+            for (let i = 0; i < rawData.length; i++) {
+              view[i] = rawData.charCodeAt(i);
+            }
+            return buffer;
+          }
+
+          options.publicKey.challenge = base64UrlToBuffer(
+            options.publicKey.challenge
+          );
+          options.publicKey.user.id = base64UrlToBuffer(
+            options.publicKey.user.id
+          );
+
+          // Debug info
+          console.log("Server RP ID:", options.publicKey.rp.id);
+          console.log("Browser hostname:", window.location.hostname);
+
+          // Ensure RP ID matches current host if testing locally
+          if (
+            options.publicKey.rp.id !== window.location.hostname &&
+            window.location.hostname !== "localhost"
+          ) {
+            options.publicKey.rp.id = window.location.hostname;
+            console.warn(
+              "Adjusted RP ID to match current host:",
+              window.location.hostname
+            );
+          }
+
+          // Call WebAuthn
+          const credential = await navigator.credentials.create({
+            publicKey: options.publicKey,
+          });
+          console.log("Credential created:", credential);
+
+          // Send attestation to server
+          const clientDataJSON = btoa(
+            String.fromCharCode(
+              ...new Uint8Array(credential.response.clientDataJSON)
+            )
+          );
+          const attestationObject = btoa(
+            String.fromCharCode(
+              ...new Uint8Array(credential.response.attestationObject)
+            )
+          );
+
+          const verifyRes = await apiFetch("/webauthn/register/verify/", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              clientDataJSON,
+              attestationObject,
+              device_name: "My Device",
+            }),
+          });
+
+          const verifyData = await safeJson(verifyRes);
+          if (verifyRes.ok) alert("Passkey registered successfully!");
+          else alert("Server verification failed. Check console.");
+        } catch (err) {
+          console.error("Passkey setup error:", err);
+          if (err.name === "SecurityError") alert("RP ID or origin mismatch.");
+          else if (err.name === "NotAllowedError")
+            alert("Operation cancelled or timed out.");
+          else alert(`WebAuthn error: ${err.name}`);
+        }
+      }
+
+      async function generateBackupCodes() {
+        const res = await apiFetch("/api/mfa/backup-codes/generate/", {
+          method: "POST",
+        });
+        if (!res) return;
+        const backupList = document.getElementById("backup-codes-list");
+        backupList.innerHTML = "";
+        try {
+          if (res.headers.get("content-type").includes("text/plain")) {
+            const blob = await res.blob();
+            const url = window.URL.createObjectURL(blob);
+            const a = document.createElement("a");
+            a.href = url;
+            a.download = "backup_codes.txt";
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            alert(
+              "Backup codes generated and downloaded — store them securely!"
+            );
+            return;
+          }
+          const data = await safeJson(res);
+          if (data.codes)
+            data.codes.forEach((code) => {
+              const li = document.createElement("li");
+              li.innerText = code;
+              backupList.appendChild(li);
+            });
+          alert(
+            "Backup codes generated! Check the list above or download them."
+          );
+        } catch (err) {
+          console.error(err);
+          alert("Error generating backup codes");
+        }
+      }
+
+      function updateBackupCodeStatus(unusedCount, newRequired = false) {
+        unusedBackupCodesCount = unusedCount;
+        const p = document.getElementById("unused-codes-count");
+        const span = document.getElementById("codes-count");
+        if (unusedCount !== undefined) {
+          span.innerText = unusedCount;
+          p.classList.remove("hidden");
+        } else {
+          p.classList.add("hidden");
+        }
+      }
+
+      async function checkStatus() {
+        const res = await apiFetch("/api/mfa/status/");
+        if (!res) return;
+        const data = await safeJson(res);
+        alert("MFA Enabled: " + data.mfa_enabled);
+      }
+
+      async function disableMFA() {
+        const password = document.getElementById("disable-password").value;
+        if (!password) return alert("Enter your password to disable MFA.");
+        const res = await apiFetch("/api/mfa/disable/", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password }),
+        });
+        if (!res) return;
+        const data = await safeJson(res);
+        if (res.status === 200) {
+          accessToken = data.tokens.access;
+          document.getElementById("mfa-section").classList.add("hidden");
+          document.getElementById("welcome-section").classList.remove("hidden");
+          alert(
+            "MFA disabled. You can now login with username and password only."
+          );
+        } else alert(data.detail || data.message);
+      }
+    </script>
+  </body>
+</html>
